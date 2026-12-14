@@ -1,0 +1,9 @@
+[package]
+name = "sudoku-generator"
+version = "0.1.0"
+edition = "2021"
+description = "A graphical Sudoku game and unique-puzzle generator"
+
+[dependencies]
+macroquad = "0.4.14"
+rand = "0.8.5"
