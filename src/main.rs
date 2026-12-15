@@ -20,6 +20,7 @@ const BLUE: Color = Color::new(0.19, 0.39, 0.73, 1.0);
 const PALE_BLUE: Color = Color::new(0.87, 0.92, 0.99, 1.0);
 const PALE_RED: Color = Color::new(1.0, 0.88, 0.87, 1.0);
 const GREEN: Color = Color::new(0.14, 0.51, 0.34, 1.0);
+const PENCIL_INK: Color = Color::new(0.34, 0.39, 0.45, 1.0);
 
 struct Game {
     puzzle: Puzzle,
@@ -329,6 +330,12 @@ fn window_conf() -> Conf {
 
 #[macroquad::main(window_conf)]
 async fn main() {
+    let font = load_ttf_font_from_bytes(include_bytes!(
+        "../assets/fonts/Ubuntu[wdth,wght].ttf"
+    ))
+    .expect("failed to load bundled Pygame-compatible font");
+    set_default_font(font);
+
     let mut game = Game::new();
     loop {
         game.update_background_generation();
@@ -480,12 +487,18 @@ fn pencil_button() -> Rect {
 
 fn draw_game(game: &Game) {
     clear_background(PAPER);
-    draw_text("SUDOKU", BOARD_X, 43.0, 30.0, INK);
-    draw_text("A fresh puzzle, every time.", BOARD_X, 66.0, 15.0, MUTED);
+    draw_text("SUDOKU", BOARD_X, 43.0, 34.0, INK);
+    draw_text("A fresh puzzle, every time.", BOARD_X, 68.0, 17.0, MUTED);
     draw_board(game);
     draw_panel(game);
     draw_buttons(game);
-    draw_text(&game.status, BOARD_X, 770.0, 19.0, if game.solved { GREEN } else { BLUE });
+    draw_text(
+        &game.status,
+        BOARD_X,
+        770.0,
+        21.0,
+        if game.solved { GREEN } else { BLUE },
+    );
 }
 
 fn draw_board(game: &Game) {
@@ -519,23 +532,31 @@ fn draw_board(game: &Game) {
             if value != 0 {
                 let color = if game.puzzle.board[row][col] != 0 { INK } else if game.solved { GREEN } else { BLUE };
                 let text = value.to_string();
-                let dimensions = measure_text(&text, None, 34, 1.0);
-                draw_text(&text, x + (CELL - dimensions.width) / 2.0, y + 42.0, 34.0, color);
+                let dimensions = measure_text(&text, None, 40, 1.0);
+                let text_x = x + (CELL - dimensions.width) / 2.0;
+                let text_y = y + (CELL - dimensions.height) / 2.0 + dimensions.offset_y;
+                draw_text(&text, text_x, text_y, 40.0, color);
             } else {
                 for mark in 1..=9 {
                     if game.pencil_marks[row][col] & (1 << mark) != 0 {
                         let mark_row = (mark - 1) / 3;
                         let mark_col = (mark - 1) % 3;
-                        let px = x + mark_col as f32 * (CELL / 3.0) + 10.0;
-                        let py = y + mark_row as f32 * (CELL / 3.0) + 15.0;
+                        let mini_cell = CELL / 3.0;
+                        let mark_text = mark.to_string();
+                        let dimensions = measure_text(&mark_text, None, 20, 1.0);
+                        let mini_x = x + mark_col as f32 * mini_cell;
+                        let mini_y = y + mark_row as f32 * mini_cell;
+                        let px = mini_x + (mini_cell - dimensions.width) / 2.0;
+                        let py = mini_y + (mini_cell - dimensions.height) / 2.0
+                            + dimensions.offset_y;
                         let color = if game.highlight_mode
                             && game.highlighted_number == Some(mark)
                         {
                             BLUE
                         } else {
-                            MUTED
+                            PENCIL_INK
                         };
-                        draw_text(mark.to_string(), px, py, 13.0, color);
+                        draw_text(mark_text, px, py, 20.0, color);
                     }
                 }
             }
@@ -552,7 +573,7 @@ fn draw_board(game: &Game) {
 }
 
 fn draw_panel(game: &Game) {
-    draw_text("NUMBERS", PANEL_X + 19.0, 125.0, 18.0, MUTED);
+    draw_text("NUMBERS", PANEL_X + 19.0, 125.0, 20.0, MUTED);
     let origin = vec2(PANEL_X + 19.0, 172.0);
     for number in 1..=9 {
         let index = number - 1;
@@ -579,8 +600,14 @@ fn draw_panel(game: &Game) {
             },
         );
         let text = number.to_string();
-        let dimensions = measure_text(&text, None, 23, 1.0);
-        draw_text(&text, center.x - dimensions.width / 2.0, center.y + 8.0, 23.0, if complete { MUTED } else { INK });
+        let dimensions = measure_text(&text, None, 27, 1.0);
+        draw_text(
+            &text,
+            center.x - dimensions.width / 2.0,
+            center.y - dimensions.height / 2.0 + dimensions.offset_y,
+            27.0,
+            if complete { MUTED } else { INK },
+        );
     }
 
     let pencil = pencil_button();
@@ -601,22 +628,31 @@ fn draw_panel(game: &Game) {
         1.5,
         if game.pencil_mode { BLUE } else { MUTED },
     );
-    draw_centered_text(if game.pencil_mode { "Pencil mode  [Space]" } else { "Pen mode  [Space]" }, pencil, 17.0, INK);
+    draw_centered_text(
+        if game.pencil_mode {
+            "Pencil mode  [Space]"
+        } else {
+            "Pen mode  [Space]"
+        },
+        pencil,
+        19.0,
+        INK,
+    );
 
     let elapsed = game.elapsed();
     let minutes = elapsed / 60;
     let seconds = elapsed % 60;
-    draw_text("SESSION", PANEL_X + 10.0, 500.0, 16.0, MUTED);
-    draw_text(format!("Time       {minutes:02}:{seconds:02}"), PANEL_X + 10.0, 535.0, 19.0, INK);
-    draw_text(format!("Mistakes   {}", game.mistakes), PANEL_X + 10.0, 568.0, 19.0, INK);
-    draw_text(format!("Hints      {}", game.hints), PANEL_X + 10.0, 601.0, 19.0, INK);
+    draw_text("SESSION", PANEL_X + 10.0, 500.0, 18.0, MUTED);
+    draw_text(format!("Time       {minutes:02}:{seconds:02}"), PANEL_X + 10.0, 535.0, 21.0, INK);
+    draw_text(format!("Mistakes   {}", game.mistakes), PANEL_X + 10.0, 568.0, 21.0, INK);
+    draw_text(format!("Hints      {}", game.hints), PANEL_X + 10.0, 601.0, 21.0, INK);
 
-    draw_text("HOW TO PLAY", PANEL_X + 10.0, 655.0, 16.0, MUTED);
-    draw_text("Click a cell, then enter 1–9.", PANEL_X + 10.0, 680.0, 14.0, MUTED);
-    draw_text("Click keypad to highlight • Shift toggle", PANEL_X + 10.0, 702.0, 14.0, MUTED);
-    draw_text("Ctrl+1–9 highlight • Q clear peer notes", PANEL_X + 10.0, 724.0, 14.0, MUTED);
-    draw_text("Arrows move • Space pencil • H hint • C check", PANEL_X + 10.0, 746.0, 14.0, MUTED);
-    draw_text("N new • R reset • Del clear", PANEL_X + 10.0, 768.0, 14.0, MUTED);
+    draw_text("HOW TO PLAY", PANEL_X + 10.0, 655.0, 18.0, MUTED);
+    draw_text("Click a cell; press 1–9 to enter.", PANEL_X + 10.0, 680.0, 15.0, MUTED);
+    draw_text("Click number to highlight • Shift toggle", PANEL_X + 10.0, 702.0, 15.0, MUTED);
+    draw_text("Ctrl+1–9 highlight • Q clear peer notes", PANEL_X + 10.0, 724.0, 15.0, MUTED);
+    draw_text("Arrows/WASD move • Space pencil", PANEL_X + 10.0, 746.0, 15.0, MUTED);
+    draw_text("H hint • C check • N new • R reset • Del clear", PANEL_X + 10.0, 768.0, 15.0, MUTED);
 }
 
 fn draw_buttons(_game: &Game) {
@@ -632,7 +668,7 @@ fn draw_buttons(_game: &Game) {
         let hovered = rect.contains(vec2(mouse_position().0, mouse_position().1));
         draw_rectangle(rect.x, rect.y, rect.w, rect.h, if hovered { PALE_BLUE } else { WHITE });
         draw_rectangle_lines(rect.x, rect.y, rect.w, rect.h, 1.5, Color::new(0.66, 0.71, 0.77, 1.0));
-        draw_centered_text(label, rect, 17.0, INK);
+        draw_centered_text(label, rect, 19.0, INK);
     }
 }
 

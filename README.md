@@ -21,6 +21,10 @@ from peer pencil marks, the arrow keys (or `WASD`) to move, `H` for a hint,
 clear a cell. The buttons provide the same actions, including revealing the
 solution.
 
+The Rust game bundles Ubuntu, the font Pygame resolves for Arial on this
+system, for consistent rendering. Its font license is included at
+`assets/fonts/LICENSE.txt`.
+
 Run the Rust tests with:
 
 ```sh
