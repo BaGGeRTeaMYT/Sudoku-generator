@@ -2,6 +2,8 @@ mod sudoku;
 
 use macroquad::prelude::*;
 use sudoku::{generate_puzzle, Board, Puzzle, SIZE};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread;
 
 const WINDOW_WIDTH: i32 = 980;
 const WINDOW_HEIGHT: i32 = 800;
@@ -24,7 +26,8 @@ struct Game {
     board: Board,
     pencil_marks: [[u16; SIZE]; SIZE],
     selected: Option<(usize, usize)>,
-    highlight: Option<u8>,
+    highlight_mode: bool,
+    highlighted_number: Option<u8>,
     pencil_mode: bool,
     mistakes: u32,
     hints: u32,
@@ -32,17 +35,22 @@ struct Game {
     started_at: f64,
     finished_at: Option<f64>,
     solved: bool,
+    next_puzzle: Option<Puzzle>,
+    generation_receiver: Option<Receiver<Puzzle>>,
+    pending_new_game: bool,
 }
 
 impl Game {
     fn new() -> Self {
         let puzzle = generate_puzzle();
-        Self {
-            board: puzzle.board,
+        let board = puzzle.board;
+        let mut game = Self {
             puzzle,
+            board,
             pencil_marks: [[0; SIZE]; SIZE],
             selected: None,
-            highlight: None,
+            highlight_mode: false,
+            highlighted_number: None,
             pencil_mode: false,
             mistakes: 0,
             hints: 0,
@@ -50,14 +58,91 @@ impl Game {
             started_at: get_time(),
             finished_at: None,
             solved: false,
+            next_puzzle: None,
+            generation_receiver: None,
+            pending_new_game: false,
+        };
+        game.start_background_generation();
+        game
+    }
+
+    fn new_game(&mut self) {
+        self.collect_background_game();
+        if self.next_puzzle.is_some() {
+            self.activate_next_game();
+        } else {
+            self.pending_new_game = true;
+            self.status = "Preparing the next puzzle...".to_owned();
+        }
+    }
+
+    fn start_background_generation(&mut self) {
+        if self.generation_receiver.is_some() || self.next_puzzle.is_some() {
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        thread::Builder::new()
+            .name("sudoku-generator".to_owned())
+            .spawn(move || {
+                let _ = sender.send(generate_puzzle());
+            })
+            .expect("failed to start puzzle generator thread");
+        self.generation_receiver = Some(receiver);
+    }
+
+    fn collect_background_game(&mut self) {
+        let result = self
+            .generation_receiver
+            .as_ref()
+            .map(Receiver::try_recv);
+        match result {
+            Some(Ok(puzzle)) => {
+                self.generation_receiver = None;
+                self.next_puzzle = Some(puzzle);
+            }
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.generation_receiver = None;
+                self.status = "Could not prepare a puzzle; trying again...".to_owned();
+                self.start_background_generation();
+            }
+            Some(Err(TryRecvError::Empty)) | None => {}
+        }
+    }
+
+    fn activate_next_game(&mut self) {
+        if let Some(puzzle) = self.next_puzzle.take() {
+            let board = puzzle.board;
+            self.puzzle = puzzle;
+            self.board = board;
+            self.pencil_marks = [[0; SIZE]; SIZE];
+            self.selected = None;
+            self.highlight_mode = false;
+            self.highlighted_number = None;
+            self.solved = false;
+            self.mistakes = 0;
+            self.hints = 0;
+            self.status = "New puzzle — good luck!".to_owned();
+            self.started_at = get_time();
+            self.finished_at = None;
+            self.pending_new_game = false;
+            self.start_background_generation();
+        }
+    }
+
+    fn update_background_generation(&mut self) {
+        self.collect_background_game();
+        if self.pending_new_game && self.next_puzzle.is_some() {
+            self.activate_next_game();
         }
     }
 
     fn reset(&mut self) {
+        self.pending_new_game = false;
         self.board = self.puzzle.board;
         self.pencil_marks = [[0; SIZE]; SIZE];
         self.selected = None;
-        self.highlight = None;
+        self.highlight_mode = false;
+        self.highlighted_number = None;
         self.mistakes = 0;
         self.hints = 0;
         self.solved = false;
@@ -71,11 +156,9 @@ impl Game {
             return;
         }
         let Some((row, col)) = self.selected else {
-            self.status = "Select an empty cell first".to_owned();
             return;
         };
         if self.puzzle.board[row][col] != 0 {
-            self.status = "That cell is part of the original puzzle".to_owned();
             return;
         }
 
@@ -84,6 +167,9 @@ impl Game {
             return;
         }
 
+        if self.board[row][col] == value {
+            return;
+        }
         self.board[row][col] = value;
         self.pencil_marks[row][col] = 0;
         if self.puzzle.solution[row][col] == value {
@@ -100,8 +186,52 @@ impl Game {
         if let Some((row, col)) = self.selected {
             if self.puzzle.board[row][col] == 0 && !self.solved {
                 self.board[row][col] = 0;
-                self.pencil_marks[row][col] = 0;
-                self.status = "Cell cleared".to_owned();
+                self.status = "Number cleared".to_owned();
+            }
+        }
+    }
+
+    fn toggle_number_highlight(&mut self) {
+        let number = self
+            .selected
+            .map(|(row, col)| self.board[row][col])
+            .unwrap_or(0);
+        self.toggle_highlight_number(number);
+    }
+
+    fn toggle_highlight_number(&mut self, number: u8) {
+        if number == 0 || (self.highlight_mode && self.highlighted_number == Some(number)) {
+            self.highlight_mode = false;
+            self.highlighted_number = None;
+        } else {
+            self.highlight_mode = true;
+            self.highlighted_number = Some(number);
+        }
+    }
+
+    fn select_highlight_number(&mut self, number: u8) {
+        self.highlight_mode = true;
+        self.highlighted_number = Some(number);
+    }
+
+    fn clear_peer_pencil_marks(&mut self) {
+        let Some((row, col)) = self.selected else {
+            return;
+        };
+        let value = self.board[row][col].max(self.puzzle.board[row][col]);
+        if value == 0 {
+            return;
+        }
+
+        for index in 0..SIZE {
+            self.pencil_marks[row][index] &= !(1 << value);
+            self.pencil_marks[index][col] &= !(1 << value);
+        }
+        let box_row = row / 3 * 3;
+        let box_col = col / 3 * 3;
+        for r in box_row..box_row + 3 {
+            for c in box_col..box_col + 3 {
+                self.pencil_marks[r][c] &= !(1 << value);
             }
         }
     }
@@ -136,7 +266,7 @@ impl Game {
 
     fn hint(&mut self) {
         if self.solved {
-            self.status = "Start a new puzzle to keep playing".to_owned();
+            self.status = "Select an empty cell to get a hint".to_owned();
             return;
         }
         let Some((row, col)) = self.selected else {
@@ -175,11 +305,15 @@ impl Game {
     }
 
     fn number_complete(&self, number: u8) -> bool {
-        (0..SIZE).all(|row| {
-            (0..SIZE).any(|col| {
-                self.board[row][col] == number && self.puzzle.solution[row][col] == number
+        self.board
+            .iter()
+            .zip(self.puzzle.solution.iter())
+            .flat_map(|(board_row, solution_row)| board_row.iter().zip(solution_row.iter()))
+            .filter(|(board_value, solution_value)| {
+                **board_value == number && **solution_value == number
             })
-        })
+            .count()
+            == SIZE
     }
 }
 
@@ -197,6 +331,7 @@ fn window_conf() -> Conf {
 async fn main() {
     let mut game = Game::new();
     loop {
+        game.update_background_generation();
         handle_input(&mut game);
         draw_game(&game);
         next_frame().await;
@@ -212,11 +347,9 @@ fn handle_input(game: &mut Game) {
             let col = ((x - BOARD_X) / CELL) as usize;
             let row = ((y - BOARD_Y) / CELL) as usize;
             game.selected = Some((row, col));
-            game.highlight = (game.board[row][col] > 0).then_some(game.board[row][col]);
         } else if let Some(number) = number_at(x, y) {
             if !game.number_complete(number) {
-                game.highlight = Some(number);
-                game.enter_number(number);
+                game.select_highlight_number(number);
             }
         } else if let Some(action) = button_at(x, y) {
             perform_action(game, action);
@@ -224,12 +357,25 @@ fn handle_input(game: &mut Game) {
             game.pencil_mode = !game.pencil_mode;
         } else {
             game.selected = None;
-            game.highlight = None;
+        }
+    }
+
+    if is_key_pressed(KeyCode::LeftShift) || is_key_pressed(KeyCode::RightShift) {
+        game.toggle_number_highlight();
+    }
+
+    let control_down =
+        is_key_down(KeyCode::LeftControl) || is_key_down(KeyCode::RightControl);
+    if let Some(number) = number_from_key() {
+        if control_down {
+            game.toggle_highlight_number(number);
+        } else {
+            game.enter_number(number);
         }
     }
 
     if is_key_pressed(KeyCode::N) {
-        *game = Game::new();
+        game.new_game();
     } else if is_key_pressed(KeyCode::R) {
         game.reset();
     } else if is_key_pressed(KeyCode::H) {
@@ -240,15 +386,10 @@ fn handle_input(game: &mut Game) {
         game.pencil_mode = !game.pencil_mode;
     } else if is_key_pressed(KeyCode::Escape) {
         game.selected = None;
-        game.highlight = None;
     } else if is_key_pressed(KeyCode::Backspace) || is_key_pressed(KeyCode::Delete) {
         game.clear_selected();
-    } else {
-        for number in 1..=9 {
-            if is_key_pressed(key_for_number(number)) {
-                game.enter_number(number);
-            }
-        }
+    } else if is_key_pressed(KeyCode::Q) {
+        game.clear_peer_pencil_marks();
     }
 
     if let Some((row, col)) = game.selected {
@@ -271,18 +412,24 @@ fn handle_input(game: &mut Game) {
     }
 }
 
-fn key_for_number(number: u8) -> KeyCode {
-    match number {
-        1 => KeyCode::Key1,
-        2 => KeyCode::Key2,
-        3 => KeyCode::Key3,
-        4 => KeyCode::Key4,
-        5 => KeyCode::Key5,
-        6 => KeyCode::Key6,
-        7 => KeyCode::Key7,
-        8 => KeyCode::Key8,
-        _ => KeyCode::Key9,
-    }
+fn number_from_key() -> Option<u8> {
+    const DIGITS: [(KeyCode, KeyCode); 9] = [
+        (KeyCode::Key1, KeyCode::Kp1),
+        (KeyCode::Key2, KeyCode::Kp2),
+        (KeyCode::Key3, KeyCode::Kp3),
+        (KeyCode::Key4, KeyCode::Kp4),
+        (KeyCode::Key5, KeyCode::Kp5),
+        (KeyCode::Key6, KeyCode::Kp6),
+        (KeyCode::Key7, KeyCode::Kp7),
+        (KeyCode::Key8, KeyCode::Kp8),
+        (KeyCode::Key9, KeyCode::Kp9),
+    ];
+    DIGITS
+        .iter()
+        .position(|(main_key, keypad_key)| {
+            is_key_pressed(*main_key) || is_key_pressed(*keypad_key)
+        })
+        .map(|index| index as u8 + 1)
 }
 
 #[derive(Clone, Copy)]
@@ -296,7 +443,7 @@ enum Action {
 
 fn perform_action(game: &mut Game, action: Action) {
     match action {
-        Action::New => *game = Game::new(),
+        Action::New => game.new_game(),
         Action::Check => game.check(),
         Action::Hint => game.hint(),
         Action::Reset => game.reset(),
@@ -358,7 +505,10 @@ fn draw_board(game: &Game) {
             }
             if game.board[row][col] != 0 && game.board[row][col] != game.puzzle.solution[row][col] {
                 background = PALE_RED;
-            } else if game.highlight == Some(game.board[row][col]) && game.board[row][col] != 0 {
+            } else if game.highlight_mode
+                && game.highlighted_number == Some(game.board[row][col])
+                && game.board[row][col] != 0
+            {
                 background = Color::new(0.89, 0.91, 0.94, 1.0);
             } else if game.selected == Some((row, col)) {
                 background = PALE_BLUE;
@@ -378,7 +528,13 @@ fn draw_board(game: &Game) {
                         let mark_col = (mark - 1) % 3;
                         let px = x + mark_col as f32 * (CELL / 3.0) + 10.0;
                         let py = y + mark_row as f32 * (CELL / 3.0) + 15.0;
-                        let color = if game.highlight == Some(mark) { BLUE } else { MUTED };
+                        let color = if game.highlight_mode
+                            && game.highlighted_number == Some(mark)
+                        {
+                            BLUE
+                        } else {
+                            MUTED
+                        };
                         draw_text(mark.to_string(), px, py, 13.0, color);
                     }
                 }
@@ -402,8 +558,14 @@ fn draw_panel(game: &Game) {
         let index = number - 1;
         let center = vec2(origin.x + (index % 3) as f32 * 67.0, origin.y + (index / 3) as f32 * 67.0);
         let complete = game.number_complete(number);
-        let active = game.highlight == Some(number);
-        let fill = if complete { Color::new(0.86, 0.93, 0.88, 1.0) } else if active { PALE_BLUE } else { WHITE };
+        let active = game.highlight_mode && game.highlighted_number == Some(number);
+        let fill = if complete {
+            Color::new(0.86, 0.93, 0.88, 1.0)
+        } else if active {
+            Color::new(0.78, 0.82, 0.88, 1.0)
+        } else {
+            WHITE
+        };
         draw_circle(center.x, center.y, 25.0, fill);
         draw_circle_lines(
             center.x,
@@ -422,8 +584,23 @@ fn draw_panel(game: &Game) {
     }
 
     let pencil = pencil_button();
-    draw_rectangle(pencil.x, pencil.y, pencil.w, pencil.h, if game.pencil_mode { PALE_BLUE } else { WHITE });
-    draw_rectangle_lines(pencil.x, pencil.y, pencil.w, pencil.h, 1.5, if game.pencil_mode { BLUE } else { MUTED });
+    let pencil_hovered = pencil.contains(vec2(mouse_position().0, mouse_position().1));
+    let pencil_fill = if pencil_hovered {
+        Color::new(0.78, 0.82, 0.88, 1.0)
+    } else if game.pencil_mode {
+        PALE_BLUE
+    } else {
+        WHITE
+    };
+    draw_rectangle(pencil.x, pencil.y, pencil.w, pencil.h, pencil_fill);
+    draw_rectangle_lines(
+        pencil.x,
+        pencil.y,
+        pencil.w,
+        pencil.h,
+        1.5,
+        if game.pencil_mode { BLUE } else { MUTED },
+    );
     draw_centered_text(if game.pencil_mode { "Pencil mode  [Space]" } else { "Pen mode  [Space]" }, pencil, 17.0, INK);
 
     let elapsed = game.elapsed();
@@ -436,8 +613,10 @@ fn draw_panel(game: &Game) {
 
     draw_text("HOW TO PLAY", PANEL_X + 10.0, 655.0, 16.0, MUTED);
     draw_text("Click a cell, then enter 1–9.", PANEL_X + 10.0, 680.0, 14.0, MUTED);
-    draw_text("Arrows move • H hint • C check", PANEL_X + 10.0, 702.0, 14.0, MUTED);
-    draw_text("N new • R reset • Del clear", PANEL_X + 10.0, 724.0, 14.0, MUTED);
+    draw_text("Click keypad to highlight • Shift toggle", PANEL_X + 10.0, 702.0, 14.0, MUTED);
+    draw_text("Ctrl+1–9 highlight • Q clear peer notes", PANEL_X + 10.0, 724.0, 14.0, MUTED);
+    draw_text("Arrows move • Space pencil • H hint • C check", PANEL_X + 10.0, 746.0, 14.0, MUTED);
+    draw_text("N new • R reset • Del clear", PANEL_X + 10.0, 768.0, 14.0, MUTED);
 }
 
 fn draw_buttons(_game: &Game) {
@@ -471,4 +650,106 @@ fn button_at_action(action: Action) -> Rect {
 fn draw_centered_text(label: &str, rect: Rect, font_size: f32, color: Color) {
     let dimensions = measure_text(label, None, font_size as u16, 1.0);
     draw_text(label, rect.x + (rect.w - dimensions.width) / 2.0, rect.y + (rect.h + dimensions.height) / 2.0 - 2.0, font_size, color);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_game() -> Game {
+        let puzzle = Puzzle {
+            board: [[0; SIZE]; SIZE],
+            solution: generate_puzzle().solution,
+        };
+        Game {
+            board: [[0; SIZE]; SIZE],
+            puzzle,
+            pencil_marks: [[0; SIZE]; SIZE],
+            selected: None,
+            highlight_mode: false,
+            highlighted_number: None,
+            pencil_mode: false,
+            mistakes: 0,
+            hints: 0,
+            status: String::new(),
+            started_at: 0.0,
+            finished_at: None,
+            solved: false,
+            next_puzzle: None,
+            generation_receiver: None,
+            pending_new_game: false,
+        }
+    }
+
+    #[test]
+    fn number_highlighting_can_be_selected_and_toggled_off() {
+        let mut game = test_game();
+        let number = game.puzzle.solution[0][0];
+        game.board[0][0] = number;
+        game.selected = Some((0, 0));
+
+        game.toggle_number_highlight();
+        assert!(game.highlight_mode);
+        assert_eq!(game.highlighted_number, Some(number));
+
+        game.toggle_number_highlight();
+        assert!(!game.highlight_mode);
+        assert_eq!(game.highlighted_number, None);
+
+        game.select_highlight_number(number);
+        assert!(game.highlight_mode);
+        assert_eq!(game.highlighted_number, Some(number));
+    }
+
+    #[test]
+    fn completed_number_requires_all_nine_correct_placements() {
+        let mut game = test_game();
+        let number = game.puzzle.solution[0][0];
+        let cells: Vec<_> = (0..SIZE)
+            .flat_map(|row| (0..SIZE).map(move |col| (row, col)))
+            .filter(|&(row, col)| game.puzzle.solution[row][col] == number)
+            .collect();
+
+        for &(row, col) in cells.iter().take(8) {
+            game.board[row][col] = number;
+        }
+        assert!(!game.number_complete(number));
+
+        let (row, col) = cells[8];
+        game.board[row][col] = number;
+        assert!(game.number_complete(number));
+    }
+
+    #[test]
+    fn peer_note_cleanup_removes_the_selected_digit_from_row_column_and_box() {
+        let mut game = test_game();
+        let selected = (4, 4);
+        let bit = 1 << 5;
+        game.selected = Some(selected);
+        game.board[selected.0][selected.1] = 5;
+        for (row, col) in [(4, 3), (3, 4), (3, 3), (0, 0)] {
+            game.pencil_marks[row][col] = bit;
+        }
+
+        game.clear_peer_pencil_marks();
+
+        for (row, col) in [(4, 3), (3, 4), (3, 3)] {
+            assert_eq!(game.pencil_marks[row][col] & bit, 0);
+        }
+        assert_eq!(game.pencil_marks[0][0] & bit, bit);
+    }
+
+    #[test]
+    fn entering_the_same_wrong_value_twice_counts_one_mistake() {
+        let mut game = test_game();
+        let correct = game.puzzle.solution[0][0];
+        let wrong = correct % 9 + 1;
+        game.selected = Some((0, 0));
+
+        game.enter_number(wrong);
+        game.enter_number(wrong);
+
+        assert_eq!(game.mistakes, 1);
+        assert_eq!(game.board[0][0], wrong);
+    }
 }
